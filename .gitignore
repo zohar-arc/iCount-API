@@ -1,0 +1,13 @@
+.env
+.env.*
+!.env.example
+.clasp.json
+*.token
+*.pem
+*.key
+*.csv
+*.xlsx
+*.pdf
+backups/
+exports/
+node_modules/

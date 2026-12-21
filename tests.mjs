@@ -1,0 +1,27 @@
+import fs from 'node:fs';
+import vm from 'node:vm';
+import assert from 'node:assert/strict';
+const source=fs.readFileSync(new URL('./Code.gs',import.meta.url),'utf8');
+const ctx=vm.createContext({Date, console, Set, Map, Utilities:{sleep(){}}, PropertiesService:{getUserProperties(){return {getProperty(k){return k==='ICOUNT_API_TOKEN'?'sandbox_mock_token1234':k==='ICOUNT_SANDBOX'?'1':null}}}}});
+vm.runInContext(source,ctx);
+function run(x){return vm.runInContext(x,ctx)}
+assert.equal(run('date_("20261221")'),run('date_("2026-12-21")'));
+assert.equal(run('date_("2026-02-30")'),'');
+assert.equal(run('date_("0000-00-00")'),'');
+assert.equal(run('num_(null)'),'');
+assert.equal(run('num_("0")'),0);
+assert.equal(run('text_("=IMPORTXML(1)")'),"'=IMPORTXML(1)");
+assert.equal(run('link_("http://unsafe")'),'');
+assert.throws(()=>run('request_("doc/create",{})'),/read operations/);
+const doc=run('docRow_({doctype:"invrec",docnum:42,dateissued:"2026-12-21",afterdiscount:100,totalwithvat:118,paid:118,currency_code:"ILS",is_cancelled:false}, "stamp")');
+assert.equal(doc.length,22);assert.equal(doc[0],'invrec:42');assert.equal(doc[7],18);assert.equal(doc[12],118);
+const expense=run('expenseRow_({expense_id:11,expense_sum:118,adv_expense:false,manual_no_vat:false},"stamp")');
+assert.equal(expense.length,22);assert.equal(expense[6],'');assert.equal(expense[8],'');assert.equal(expense[13],118);
+assert.equal(run('csvQuote_("=1+2")'),'"\'=1+2"');
+assert.equal(run('csvQuote_(-10)'),'"-10"');
+assert.throws(()=>run('key_("","document")'),/invalid/);
+run('request_=(endpoint,body)=>({results_count:101,results_list:Array.from({length:body.offset===0?100:1},(_,i)=>({id:body.offset+i+1}))})');
+assert.equal(run('allPages_("doc/search",{},"results_list","results_count",x=>String(x.id)).length'),101);
+run('request_=(endpoint,body)=>({results_count:101,results_list:Array.from({length:body.offset===0?100:1},(_,i)=>({id:i+1}))})');
+assert.throws(()=>run('allPages_("doc/search",{},"results_list","results_count",x=>String(x.id))'),/Duplicate/);
+console.log('Offline tests passed.');
