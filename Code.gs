@@ -3,7 +3,7 @@
  * Install as a private bound Apps Script project. No credential in this file.
  * Source contracts: https://apiv3.icount.co.il/
  */
-const VERSION = '0.1.0';
+const VERSION = '0.1.1';
 const BASE = 'https://api.icount.co.il/api/v3.php/';
 const SANDBOX = 'https://sandbox.icount.co.il/api/v3.php/';
 const CAPACITY = 1000;
@@ -221,14 +221,25 @@ function exportAccountingPeriod(){
  const p=periodPrompt_();if(!p)return;
  const first=date_(p.start),last=date_(p.end);
  const cfg=[{tab:TAB.docs,dateCol:4},{tab:TAB.expenses,dateCol:5},{tab:TAB.receipts,dateCol:2},{tab:TAB.payments,dateCol:2}];
- const folder=DriveApp.createFolder('Finance review '+p.start+' to '+p.end);
+ const files=[];
  for(const {tab,dateCol} of cfg){
   const s=sh_(tab),width=s.getLastColumn(),raw=s.getRange(1,1,CAPACITY+1,width).getValues(),display=s.getRange(1,1,CAPACITY+1,width).getDisplayValues();
   const rows=[display[0]];
   for(let i=1;i<raw.length;i++){const v=raw[i][dateCol-1];const n=v instanceof Date?date_(Utilities.formatDate(v,'Asia/Jerusalem','yyyy-MM-dd')):typeof v==='number'?Math.floor(v):date_(v);if(raw[i][0]!==''&&n!==''&&n>=first&&n<=last)rows.push(display[i]);}
   const csv='\uFEFF'+rows.map(r=>r.map(csvQuote_).join(',')).join('\r\n');
-  folder.createFile(tab+'.csv',csv,MimeType.CSV);
+  files.push({name:tab+'.csv',content:csv});
  }
- folder.createFile('README.txt','Export for accountant review only. Not a statutory accounting file. Actual/operational rows and original iCount documents are separate. Validate cancellations, withholding, currency, tax basis, missing links and reconciliation against source. The folder is not automatically shared.');
- SpreadsheetApp.getUi().alert('נוצרה תיקיית ייצוא פרטית: '+folder.getUrl());
+ files.push({name:'README.txt',content:'Export for accountant review only. Not a statutory accounting file. Actual/operational rows and original iCount documents are separate. Validate cancellations, withholding, currency, tax basis, missing links and reconciliation against source. Downloaded copies contain private business data.'});
+ SpreadsheetApp.getUi().showModalDialog(HtmlService.createHtmlOutput(exportHtml_(files)).setWidth(460).setHeight(420),'ייצוא להנהלת חשבונות');
+}
+
+// Encode data as base64, not HTML/script text. Downloads are user-initiated within the private dialog.
+function exportHtml_(files){
+ const esc = s => String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+ const links=files.map(f=>{
+  const name=esc(f.name),mime=f.name.endsWith('.csv')?'text/csv':'text/plain';
+  const encoded=Utilities.base64Encode(f.content,Utilities.Charset.UTF_8);
+  return '<li style="margin:14px 0"><a download="'+name+'" href="data:'+mime+';charset=utf-8;base64,'+encoded+'">'+name+'</a></li>';
+ }).join('');
+ return '<!doctype html><html dir="rtl"><meta charset="utf-8"><body style="font:14px Arial;padding:18px"><p>הורד כל קובץ בנפרד לתיקייה פרטית. נדרש אימות רואה החשבון לפני שימוש. אין שיתוף אוטומטי.</p><ul>'+links+'</ul></body></html>';
 }

@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import vm from 'node:vm';
 import assert from 'node:assert/strict';
 const source=fs.readFileSync(new URL('./Code.gs',import.meta.url),'utf8');
-const ctx=vm.createContext({Date, console, Set, Map, Utilities:{sleep(){}}, PropertiesService:{getUserProperties(){return {getProperty(k){return k==='ICOUNT_API_TOKEN'?'sandbox_mock_token1234':k==='ICOUNT_SANDBOX'?'1':null}}}}});
+const ctx=vm.createContext({Date, console, Set, Map, Utilities:{sleep(){},Charset:{UTF_8:"UTF_8"},base64Encode(s){return Buffer.from(s,"utf8").toString("base64")}}, PropertiesService:{getUserProperties(){return {getProperty(k){return k==='ICOUNT_API_TOKEN'?'sandbox_mock_token1234':k==='ICOUNT_SANDBOX'?'1':null}}}}});
 vm.runInContext(source,ctx);
 function run(x){return vm.runInContext(x,ctx)}
 assert.equal(run('date_("20261221")'),run('date_("2026-12-21")'));
@@ -24,4 +24,11 @@ run('request_=(endpoint,body)=>({results_count:101,results_list:Array.from({leng
 assert.equal(run('allPages_("doc/search",{},"results_list","results_count",x=>String(x.id)).length'),101);
 run('request_=(endpoint,body)=>({results_count:101,results_list:Array.from({length:body.offset===0?100:1},(_,i)=>({id:i+1}))})');
 assert.throws(()=>run('allPages_("doc/search",{},"results_list","results_count",x=>String(x.id))'),/Duplicate/);
+const html=run('exportHtml_([{name:"test<&.csv",content:"נתונים פרטיים"}])');
+assert.match(html,/download="test&lt;&amp;\.csv"/);
+assert.ok(html.includes(Buffer.from("נתונים פרטיים","utf8").toString("base64")));
+assert.ok(!html.includes("נתונים פרטיים"));
+const manifest=JSON.parse(fs.readFileSync(new URL('./appsscript.json',import.meta.url),'utf8'));
+assert.ok(!manifest.oauthScopes.includes("https://www.googleapis.com/auth/drive"));
+assert.ok(!source.includes("DriveApp."));
 console.log('Offline tests passed.');
