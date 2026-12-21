@@ -1,9 +1,9 @@
 /**
- * iCount -> Google Sheets (read-only).
+ * iCount -> Google Sheets (read import + approved deal issuance).
  * Install as a private bound Apps Script project. No credential in this file.
  * Source contracts: https://apiv3.icount.co.il/
  */
-const VERSION = '0.1.1';
+const VERSION = '0.2.0';
 const BASE = 'https://api.icount.co.il/api/v3.php/';
 const SANDBOX = 'https://sandbox.icount.co.il/api/v3.php/';
 const CAPACITY = 1000;
@@ -13,6 +13,7 @@ function onOpen() {
   SpreadsheetApp.getUi().createMenu('ניהול כספים')
     .addItem('הגדרת חיבור iCount','openConnectionDialog')
     .addItem('בדיקת חיבור (ללא כתיבה ב־iCount)','testConnection')
+    .addItem('הפקת חשבון עסקה מדרישה מאושרת','issueSelectedDeal')
     .addSeparator().addItem('סנכרון מסמכים והוצאות לפי תאריכים','syncPeriod')
     .addItem('סנכרון לקוחות וספקים','syncContacts')
     .addItem('ייבוא קטלוג פריטים (אם זמין בחשבון)','syncProducts')
@@ -22,7 +23,7 @@ function onOpen() {
     .addToUi();
 }
 function openConnectionDialog(){
- const html=HtmlService.createHtmlOutput('<!doctype html><html dir="rtl"><meta charset="utf-8"><body style="font:14px Arial;padding:18px"><p>הזן טוקן API של משתמש ייעודי לקריאה בלבד. הטוקן נשמר ב-User Properties שלך, לא בגיליון.</p><label>API token <input id="token" type="password" autocomplete="off" style="width:95%"></label><p><label><input id="sand" type="checkbox">סביבת Sandbox בלבד</label></p><button id="btn" onclick="save()">שמור</button><p id="result"></p><script>function save(){let t=document.getElementById("token"),b=document.getElementById("btn");b.disabled=true;google.script.run.withSuccessHandler(()=>{t.value="";document.getElementById("result").textContent="נשמר. כעת הפעל בדיקת חיבור.";b.disabled=false}).withFailureHandler(()=>{t.value="";document.getElementById("result").textContent="לא נשמר. בדוק הרשאות.";b.disabled=false}).saveConnection(t.value,document.getElementById("sand").checked)}</script></body></html>').setWidth(435).setHeight(280);
+ const html=HtmlService.createHtmlOutput('<!doctype html><html dir="rtl"><meta charset="utf-8"><body style="font:14px Arial;padding:18px"><p>הזן טוקן API של משתמש ייעודי בעל הרשאות מוגבלות לקריאה ולהפקת חשבון עסקה. הטוקן נשמר ב-User Properties שלך, לא בגיליון.</p><label>API token <input id="token" type="password" autocomplete="off" style="width:95%"></label><p><label><input id="sand" type="checkbox">סביבת Sandbox בלבד</label></p><button id="btn" onclick="save()">שמור</button><p id="result"></p><script>function save(){let t=document.getElementById("token"),b=document.getElementById("btn");b.disabled=true;google.script.run.withSuccessHandler(()=>{t.value="";document.getElementById("result").textContent="נשמר. כעת הפעל בדיקת חיבור.";b.disabled=false}).withFailureHandler(()=>{t.value="";document.getElementById("result").textContent="לא נשמר. בדוק הרשאות.";b.disabled=false}).saveConnection(t.value,document.getElementById("sand").checked)}</script></body></html>').setWidth(435).setHeight(280);
  SpreadsheetApp.getUi().showModalDialog(html,'הגדרת iCount');
 }
 function saveConnection(token,sandbox) {
@@ -42,6 +43,11 @@ function config_(){
 }
 function request_(endpoint,body){
   if(!READ.has(endpoint)) throw new Error('Only documented read operations are enabled');
+  return post_(endpoint,body);
+}
+// Internal transport, called only by the read guard or the fixed deal workflow.
+function post_(endpoint,body){
+  if(!READ.has(endpoint)&&endpoint!=='doc/create')throw new Error('Endpoint not allowed');
   const c=config_();
   const response=UrlFetchApp.fetch((c.sandbox?SANDBOX:BASE)+endpoint,{
     method:'post',contentType:'application/json',headers:{Authorization:'Bearer '+c.token},payload:JSON.stringify(body||{}),
@@ -148,6 +154,73 @@ function testConnection(){
  log_('בדיקת חיבור','תקין',0,0,c.sandbox?'sandbox':'production','No iCount document changed');
  SpreadsheetApp.getUi().alert('החיבור עבר בדיקה בקריאה בלבד ('+(c.sandbox?'Sandbox':'Production')+').');
 }
+
+// Production deal only; no payment fields, no email/SMS, no pay link.
+function dealPayload_(clientId,description,gross,sanity){
+ const id=String(clientId).trim();
+ if(!/^[1-9]\d*$/.test(id)||!Number.isSafeInteger(Number(id)))throw new Error('Invalid existing client ID');
+ if(typeof description!=='string'||!description.trim()||description.trim().length>500)throw new Error('Invalid description');
+ if(typeof gross!=='number'||!Number.isFinite(gross)||gross<=0||gross>10000000||Math.abs(gross*100-Math.round(gross*100))>0.000001)throw new Error('Invalid gross ILS amount');
+ if(typeof sanity!=='string'||!/^deal-[a-f0-9]{25}$/.test(sanity))throw new Error('Invalid idempotency key');
+ return {doctype:'deal',client_id:Number(id),currency_code:'ILS',items:[{description:description.trim(),quantity:1,unitprice_incvat:gross}],totalwithvat:gross,sanity_string:sanity,send_email:false,send_sms:false,enable_paynow:false};
+}
+function dealKey_(requestId){
+ const digest=Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256,String(requestId),Utilities.Charset.UTF_8);
+ return 'deal-'+digest.map(b=>('0'+((b+256)%256).toString(16)).slice(-2)).join('').slice(0,25);
+}
+function readDealRow_(sheet,row){
+ if(sheet.getName()!==TAB.requests||row<2||row>CAPACITY+1)throw new Error('בחר שורת דרישה מאושרת');
+ const v=sheet.getRange(row,1,1,14).getValues()[0];
+ const id=String(v[0]).trim(),client=String(v[2]).trim(),desc=String(v[3]).trim(),gross=v[7];
+ if(!/^REQ-[A-Za-z0-9-]+$/.test(id)||!client||!desc||v[10]!=='מאושרת'||v[12])throw new Error('נדרשת דרישה מאושרת עם מזהה, לקוח ותיאור, ללא מסמך iCount קיים');
+ const requests=sheet.getRange(2,1,CAPACITY,1).getDisplayValues().filter(r=>r[0]===id);
+ if(requests.length!==1)throw new Error('Duplicate/missing request identifier');
+ const clients=sh_(TAB.clients).getRange(2,1,CAPACITY,3).getDisplayValues().filter(r=>r[0]===client);
+ if(clients.length!==1||!clients[0][1])throw new Error('בחר לקוח יחיד עם מזהה iCount קיים');
+ const [,name,clientId]=clients[0];
+ return {id,client,name,desc,gross,net:v[5],vat:v[6],payload:dealPayload_(clientId,desc,gross,dealKey_(id))};
+}
+function issueSelectedDeal(){
+ const c=config_();if(c.sandbox)throw new Error('הפקה בגיליון הייצור אסורה עם טוקן Sandbox');
+ const sheet=ss_().getActiveSheet(),row=sheet.getActiveRange().getRow(),ui=SpreadsheetApp.getUi();
+ const draft=readDealRow_(sheet,row);
+ const answer=ui.alert('אישור הפקת חשבון עסקה אמיתי',
+   'לקוח: '+draft.name+' (iCount '+draft.payload.client_id+')\nתיאור: '+draft.desc+'\nסה״כ כולל מע״מ: '+draft.gross.toFixed(2)+' ₪\nמע״מ לפי הגדרות iCount. אין תשלום, אין שליחת הודעות ואין קישור לתשלום.\nלהפיק מסמך אחד?',ui.ButtonSet.YES_NO);
+ if(answer!==ui.Button.YES)return;
+ // Lock after modal confirmation; Apps Script UI suspends execution.
+ const result=withLock_(()=>{
+  const current=readDealRow_(sheet,row);
+  if(JSON.stringify(current)!==JSON.stringify(draft))throw new Error('הדרישה השתנתה; יש לאשר מחדש');
+  const props=PropertiesService.getDocumentProperties(),journal='ISSUE_'+draft.payload.sanity_string;
+  if(props.getProperty(journal))throw new Error('ניסיון הפקה קודם קיים; בדוק את iCount לפני כל פעולה נוספת');
+  // Verify that the ID still refers to the approved client on the source account.
+  const clients=allPages_('client/get_list',{detail_level:1,list_type:'array'},'clients','clients_count',d=>key_(d.client_id||d._id,'client'));
+  const match=clients.filter(d=>String(d.client_id||d._id)===String(draft.payload.client_id));
+  if(match.length!==1||String(match[0].client_name).trim()!==draft.name.trim())throw new Error('לקוח לא אומת מול iCount; סנכרן לקוחות ובדוק את השיוך');
+  const log=sh_(TAB.log);if(log.getLastRow()>=CAPACITY+1)throw new Error('יומן מלא; לא ניתן להפיק');
+  // Record intent before the write. After timeout/error leave the guard in place.
+  props.setProperty(journal,JSON.stringify({state:'PENDING',at:new Date().toISOString()}));
+  log_('הפקת חשבון עסקה','ממתין לאימות',0,0,'',draft.payload.sanity_string);
+  let result;
+  try{
+   result=post_('doc/create',draft.payload);
+   if(result.doctype!=='deal'||!/^\d+$/.test(String(result.docnum))||Number(result.docnum)<=0||Number(result.client_id)!==draft.payload.client_id)throw new Error('Unexpected creation response');
+  }catch(e){
+   props.setProperty(journal,JSON.stringify({state:'UNKNOWN',at:new Date().toISOString()}));
+   log_('הפקת חשבון עסקה','נדרש בירור',0,0,'',draft.payload.sanity_string+' — no automatic retry');
+   throw new Error('תוצאת הפקה אינה ודאית. אין לנסות שוב. בדוק ב-iCount לפי הלקוח והדרישה.');
+  }
+  const docKey='deal:'+result.docnum;
+  props.setProperty(journal,JSON.stringify({state:'ISSUED',docKey,at:new Date().toISOString()}));
+  // If saving fails, the persistent guard still blocks retry.
+  if(String(sheet.getRange(row,1).getValue())!==draft.id||sheet.getRange(row,13).getValue())throw new Error('מסמך הופק; שייך ידנית '+docKey+' לאחר בדיקה. אין להפיק שוב.');
+  sheet.getRange(row,13).setValue(docKey);
+  log_('הפקת חשבון עסקה','התקבל מספר מסמך',0,1,'',docKey+' — verify totals and PDF in iCount');
+  return docKey;
+ });
+ ui.alert('התקבל מספר מסמך '+result+'. יש לאמת סכום וקובץ PDF ב-iCount לפני שליחה. סנכרן את תקופת ההפקה כדי להציגו בגיליון.');
+}
+
 function periodPrompt_(){
  const ui=SpreadsheetApp.getUi(),a=ui.prompt('תחילת תקופה','YYYY-MM-DD',ui.ButtonSet.OK_CANCEL);
  if(a.getSelectedButton()!==ui.Button.OK)return null;
